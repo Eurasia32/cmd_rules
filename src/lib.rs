@@ -281,14 +281,52 @@ pub fn subcommands(command: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Every operator and bracket, quotes ignored: where a command is taken apart
+/// when it must be seen into, giving more texts, never fewer.
+static WIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||\|&|[;|&\r\n(){}`]|\$\(").unwrap());
+
+/// The programs [command] runs, in order and each once: the first word of
+/// every part once assignments and wrappers are off, by its name where a
+/// path names it, and `sudo` where a part runs through it. No argument, no
+/// value: what a log may keep of a command that can hold a secret.
+///
+/// A command [subcommands] cannot take apart, or one with a substitution, is
+/// split at every operator and bracket instead, quotes ignored, and a word that cannot name a program (a
+/// quote, an expansion) is left out. What runs inside `sh -c '…'`, a script
+/// or `eval` is not seen: those are `sh`, `bash`, `eval`.
+pub fn programs(command: &str) -> Vec<String> {
+    // A substitution runs a program wherever it is written, quotes included.
+    let substitutes = ["$(", "`", "<(", ">("].iter().any(|s| command.contains(s));
+    let parts = subcommands(command)
+        .filter(|_| !substitutes)
+        .unwrap_or_else(|| WIDE.split(command).map(str::to_string).collect());
+    let name = |w: &str| {
+        let w = w.rsplit('/').next().unwrap_or(w);
+        let ok = !w.is_empty()
+            && !w.starts_with('-')
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+@:".contains(c));
+        ok.then(|| w.to_owned())
+    };
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        let part = collapse(&part);
+        let assigned = |w: &&str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let sudo = part.split_whitespace().find(|w| !assigned(w)) == Some("sudo");
+        let program = strip_wrappers(&part, true).split_whitespace().next().and_then(name);
+        for found in [sudo.then(|| "sudo".to_owned()), program].into_iter().flatten() {
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+    }
+    out
+}
+
 /// Every text a deny or ask rule should be held against: the parts, the
 /// parts of what is inside a substitution or subshell, without and with
 /// their wrappers, and the whole line.
 fn candidates(command: &str) -> Vec<String> {
     let mut out = vec![collapse(command)];
-    // Taken apart at every operator and bracket, quotes ignored: more texts
-    // to check, never fewer.
-    static WIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||\|&|[;|&\r\n(){}`]|\$\(").unwrap());
     for part in WIDE.split(command).chain(subcommands(command).unwrap_or_default().iter().map(String::as_str)) {
         let p = collapse(part);
         if p.is_empty() {
@@ -391,6 +429,19 @@ pub fn strip_wrappers(part: &str, any_env: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_named_by_its_programs_and_nothing_it_was_given() {
+        assert_eq!(programs("set -e\ndocker compose pull\ndocker compose up -d"), ["set", "docker"]);
+        assert_eq!(programs("PASSWORD=x mysql -u root -px db < dump.sql"), ["mysql"]);
+        assert_eq!(programs("sudo -u www rm -rf /srv/cache"), ["sudo", "rm"]);
+        assert_eq!(programs("/opt/tools/bin/backup --key k && timeout 30 curl -s x"), ["backup", "curl"]);
+        // Not taken apart by quotes: split at every bracket instead.
+        assert_eq!(programs("(cd /srv && make) | tee log"), ["cd", "make", "tee"]);
+        assert_eq!(programs("echo \"$(cat /etc/shadow)\""), ["echo", "cat"]);
+        assert_eq!(programs("sh -c 'rm -rf /'"), ["sh"]);
+        assert!(programs("   ").is_empty());
+    }
 
     #[test]
     fn a_glob_matches_the_whole_command_and_nothing_special_but_the_star() {
