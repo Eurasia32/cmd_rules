@@ -2,8 +2,10 @@
 name = "fl_pi_rules"
 version = "0.1.0"
 edition = "2024"
-description = "Command permission rules (allow, ask, deny), shared by fl_pi_llm and its hosts"
+description = "Command permission rules (allow, ask, deny) for the commands an agent runs"
 license = "AGPL-3.0-only"
+repository = "https://github.com/lollipopkit/fl_pi_rules"
+readme = "README.md"
 
 [dependencies]
 regex = "1"
