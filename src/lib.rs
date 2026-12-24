@@ -10,11 +10,12 @@
 //! ask rule matching any part decides, an allow rule must cover every part
 //! (a read included). A command allow rules
 //! cannot see through — a substitution, a subshell, a write by redirection,
-//! a quote left open — is never allowed by a rule; deny and ask rules still
-//! look inside it.
+//! a quote left open, a comment, a here-document, `$'…'` — is never allowed by
+//! a rule; deny and ask rules still look inside it.
 //!
-//! Deny and ask rules also see a command with `env`, `timeout`, `stdbuf` and
-//! the like taken off and a program named by its path by its name
+//! Deny and ask rules also see a command with `env`, `timeout`, `stdbuf`, the
+//! keyword before it (`then rm …`) and the like taken off, and a program named
+//! by its path by its name
 //! (`/bin/rm` meets `rm *`). Otherwise rules match the text written, not the
 //! program run: `rm *` in `deny` does not stop `sh -c 'rm …'`. They state
 //! what to ask about and what never to do, and are not a boundary around a
@@ -188,38 +189,41 @@ fn glob(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
-static WRITE_REDIRECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^<0-9&])[0-9]?>>?\s*[^&\s]").unwrap());
-static QUIET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[012]?>>?\s*/dev/null\b").unwrap());
-
 /// Whether allow rules may see this command as its parts: nothing runs that
 /// the parts do not show, and nothing is written by redirection.
 fn allowable(command: &str) -> bool {
-    // Only a descriptor copied to another (`2>&1`) is taken out: a write that
-    // follows one (`2>&1>/tmp/x`) stays, and `&>file` or `>&file` writes too.
-    static FD_DUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]*>&([0-9]+|-)").unwrap());
-    static BOTH_TO_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&>>?\s*[^\s&]|>&\s*[^\s0-9&-]").unwrap());
-    let quiet = QUIET.replace_all(command, "");
-    let line = FD_DUP.replace_all(&quiet, "");
-    !(command.contains("$(")
-        || command.contains('`')
-        || command.contains("<(")
-        || command.contains(">(")
-        || WRITE_REDIRECT.is_match(&line)
-        || BOTH_TO_FILE.is_match(&line))
+    // The redirections that write no file: to `/dev/null`, and a descriptor
+    // copied to another (`2>&1`). Each to its end, or it is the start of a name
+    // (`>&1x` writes `1x`); what follows is looked at too (`2>&1>/tmp/x`).
+    static HARMLESS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9]*(?:>>?\s*/dev/null|>&\s*(?:[0-9]+|-))(\s|[;|&<>]|$)").unwrap());
+    let left = HARMLESS.replace_all(command, "$1");
+    !(command.contains("$(") || command.contains('`') || command.contains("<(") || left.contains('>'))
 }
 
 /// The commands in [command], quotes respected; `None` when it cannot be
 /// taken apart: a quote left open, a subshell, a group, an operator with
-/// nothing after it.
+/// nothing after it, and what the shells read differently or as no command at
+/// all, where a quote could hide the lines after it: a comment, a
+/// here-document, `$'…'`, a `'` after a backslash.
 pub fn subcommands(command: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = command.chars().peekable();
     let mut quote: Option<char> = None;
     let mut pending_operator = false;
+    // The character before, where it stands for itself: neither quoted nor
+    // escaped.
+    let mut before: Option<char> = None;
     while let Some(c) = chars.next() {
+        let last = before.replace(c);
         if let Some(q) = quote {
             cur.push(c);
+            before = None;
+            // Where fish reads the quote as escaped, and others as the end.
+            if c == '\\' && q == '\'' && chars.peek() == Some(&'\'') {
+                return None;
+            }
             if c == q {
                 quote = None;
             } else if c == '\\'
@@ -231,20 +235,24 @@ pub fn subcommands(command: &str) -> Option<Vec<String>> {
             continue;
         }
         match c {
+            '\'' if last == Some('$') => return None,
             '\'' | '"' => {
                 quote = Some(c);
                 cur.push(c);
             }
             '\\' => {
                 cur.push(c);
+                before = None;
                 if let Some(n) = chars.next() {
                     cur.push(n);
                 }
             }
             '(' | ')' | '{' | '}' => return None,
+            '#' if cur.is_empty() || last.is_some_and(|l| l.is_whitespace() || matches!(l, '<' | '>' | '&')) => return None,
+            '<' if last == Some('<') && chars.peek() != Some(&'<') && !cur.ends_with("<<") => return None,
             ';' | '\n' | '\r' | '|' | '&' => {
                 // `2>&1`, `>&2`: a redirection, not an operator.
-                if c == '&' && (cur.ends_with('>') || cur.ends_with('<')) {
+                if c == '&' && matches!(last, Some('>' | '<')) {
                     cur.push(c);
                     continue;
                 }
@@ -351,20 +359,28 @@ fn candidates(command: &str) -> Vec<String> {
 
 /// Environment assignments a rule may look past when it allows: they change
 /// how a command speaks, not what it does.
-const SAFE_ENV: &[&str] = &["LANG", "LANGUAGE", "TZ", "NO_COLOR", "TERM", "COLUMNS", "LINES", "PAGER", "SYSTEMD_PAGER", "DEBIAN_FRONTEND"];
+const SAFE_ENV: &[&str] = &["LANG", "LANGUAGE", "TZ", "NO_COLOR", "TERM", "COLUMNS", "LINES", "DEBIAN_FRONTEND"];
+
+/// Those that name a command to show the output with: none, or `cat`.
+const PAGERS: &[&str] = &["PAGER", "SYSTEMD_PAGER"];
 
 /// [part] without what only runs it: `sudo`, `timeout 30`, `time`, `nice
 /// -n 5`, `nohup`, `stdbuf -oL`, `command`, `builtin`, `noglob`, a bare
-/// `xargs`, and leading assignments ([any_env]: every one; otherwise only
-/// [`SAFE_ENV`] and `LC_*`).
+/// `xargs`, and leading assignments (those of [`SAFE_ENV`], `LC_*`, and a pager
+/// that is `cat`).
+///
+/// [any_env] for a text that is only checked, never allowed: every assignment
+/// goes, and so do `env`, the options of `sudo`, `exec` and the shell's keyword
+/// before a command (`do`, `then`, `!`).
 pub fn strip_wrappers(part: &str, any_env: bool) -> String {
     let mut words: Vec<&str> = part.split_whitespace().collect();
     while let Some(first) = words.first().copied() {
-        let took = if let Some((name, _)) = first.split_once('=')
+        let took = if let Some((name, value)) = first.split_once('=')
             && !name.is_empty()
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            if any_env || SAFE_ENV.contains(&name) || name.starts_with("LC_") { 1 } else { 0 }
+            let plain = PAGERS.contains(&name) && matches!(value.trim_matches(['\'', '"']), "" | "cat");
+            if any_env || plain || SAFE_ENV.contains(&name) || name.starts_with("LC_") { 1 } else { 0 }
         } else {
             match first {
                 // Its options too where more texts are checked (deny, ask):
@@ -380,6 +396,7 @@ pub fn strip_wrappers(part: &str, any_env: bool) -> String {
                     // `command -v` looks a command up; it does not run one.
                     if first == "command" && words.get(1).is_some_and(|w| w.starts_with('-')) { 0 } else { 1 }
                 }
+                "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "exec" | "coproc" if any_env => 1,
                 "xargs" if words.get(1).is_some_and(|w| !w.starts_with('-')) => 1,
                 // Only where more texts are checked (deny, ask): `env` may
                 // set anything.
@@ -440,6 +457,7 @@ mod tests {
         assert_eq!(programs("(cd /srv && make) | tee log"), ["cd", "make", "tee"]);
         assert_eq!(programs("echo \"$(cat /etc/shadow)\""), ["echo", "cat"]);
         assert_eq!(programs("sh -c 'rm -rf /'"), ["sh"]);
+        assert_eq!(programs("for d in a b; do rm -rf $d; done"), ["for", "rm", "done"]);
         assert!(programs("   ").is_empty());
     }
 
@@ -534,6 +552,10 @@ mod tests {
         assert_eq!(r.verdict("sudo -n rm x"), RuleVerdict::Deny("rm *".into()));
         assert_eq!(r.verdict("sudo -u root rm x"), RuleVerdict::Deny("rm *".into()));
         assert_eq!(r.verdict("cd / && /usr/bin/git clean -fd"), RuleVerdict::Ask("git clean *".into()));
+        // After a keyword of the shell.
+        for c in ["for d in a; do rm -rf $d; done", "if true; then rm x; fi", "if false\nthen :\nelse rm x\nfi", "while rm x; do :; done", "! rm x", "exec rm x"] {
+            assert_eq!(r.verdict(c), RuleVerdict::Deny("rm *".into()), "{c}");
+        }
         // Never more for allow: a path or env is not what the rule names.
         let a = rules(&["rm *"], &[], &[]);
         assert_eq!(a.verdict("/bin/rm x"), RuleVerdict::None);
@@ -559,6 +581,52 @@ mod tests {
         assert_eq!(e.verdict("echo ok >&/tmp/x"), RuleVerdict::None);
         assert_eq!(r.verdict("FOO=1 systemctl restart nginx"), RuleVerdict::None);
         assert_eq!(r.verdict("ls"), RuleVerdict::None);
+    }
+
+    #[test]
+    fn nothing_hides_behind_a_rule_that_allows() {
+        let r = rules(&["df *", "echo *", "cat *"], &[], &[]);
+        for c in [
+            // In a comment, a quote is no quote.
+            "df -h # '\nrm -rf /srv\n#'",
+            "df -h #'\nrm -rf /srv\n#'",
+            "df -h;#'\nrm -rf /srv\n#'",
+            // Escaped where bash reads it, and not where dash does.
+            r"df $'\'' ; rm -rf /srv #'",
+            r"echo '\'' ; rm -rf /srv #'",
+            // Nor in a here-document.
+            "cat <<EOF\ncat '\nEOF\nrm -rf /srv\ncat '",
+            "cat <<-'EOF'\ncat \"\n\tEOF\nrm -rf /srv\ncat \"",
+            // Writes.
+            "echo '* * * * * root id '#12>/etc/cron.d/x",
+            "echo x 12>/etc/x",
+            "echo x >&1x",
+            "echo x >&-x",
+            "echo x >/dev/null.d/x",
+            "echo x >| /etc/x",
+            "echo x <> /etc/x",
+            // A `>` that is an argument, then the background.
+            r"echo \>&2to3 -w x.py",
+            "PAGER='rm -rf /srv' cat x",
+        ] {
+            assert_eq!(r.verdict(c), RuleVerdict::None, "{c}");
+        }
+        for c in [
+            "echo a#b c",
+            "echo '# x'",
+            r"echo 'it'\''s' 'a\b'",
+            r"echo \# x",
+            "cat <<<text",
+            "echo x 2>&1 >/dev/null",
+            "echo x >/dev/null 2>&1",
+            "echo x 2>/dev/null | cat -",
+            "echo x >&2",
+            "echo x >& 2",
+            "PAGER=cat cat x",
+            "PAGER= cat x",
+        ] {
+            assert!(matches!(r.verdict(c), RuleVerdict::Allow(_)), "{c}");
+        }
     }
 
     #[test]
