@@ -293,13 +293,14 @@ fn writes(command: &str) -> bool {
         return false;
     }
     // To `/dev/null`, and a descriptor copied to another (`2>&1`). Each to its
-    // end, or it is the start of a name (`>&1x` writes `1x`); what follows is
-    // looked at too (`2>&1>/tmp/x`).
+    // end, or it is the start of a name (`>&1x` writes `1x`, and so does the
+    // carriage return of a line's end); what follows is looked at too
+    // (`2>&1>/tmp/x`).
     // Replacing one match at a time with a NUL sentinel handles adjacent
     // redirections (`2>&1>/dev/null`, `2>&1>>/dev/null`) without splitting `>>`
     // or gluing surrounding tokens (`>2>&1 /dev/null`, `>/dev/null2>&1`).
     static HARMLESS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"([0-9]*(?:>>?[ \t]*/dev/null|>&[ \t]*(?:[0-9]+|-)))(?:\s|[;|&<>]|$)").unwrap());
+        LazyLock::new(|| Regex::new(r"([0-9]*(?:>>?[ \t]*/dev/null|>&[ \t]*(?:[0-9]+|-)))(?:[ \t\n;|&<>]|$)").unwrap());
     let mut left = command.to_string();
     while let Some(m) = HARMLESS.captures(&left).and_then(|c| c.get(1)) {
         left.replace_range(m.range(), "\x00");
@@ -929,6 +930,8 @@ mod tests {
             "echo '* * * * * root id '#12>/etc/cron.d/x",
             "echo x 12>/etc/x",
             "echo x >&1x",
+            "echo x 2>&1\r\n",
+            "echo x >/dev/null\r\ndf -h",
             "echo x >&-x",
             "echo x >/dev/null.d/x",
             "echo x >| /etc/x",
