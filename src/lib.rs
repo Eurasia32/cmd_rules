@@ -10,8 +10,12 @@
 //! ask rule matching any part decides, an allow rule must cover every part
 //! (a read included). A command allow rules
 //! cannot see through — a substitution, a subshell, a write by redirection,
-//! a quote left open, a comment, a here-document, `$'…'` — is never allowed by
-//! a rule; deny and ask rules still look inside it.
+//! a quote left open, a comment, a here-document, `$'…'`, an expansion that
+//! does more than name a variable, white space only some shells split at — is
+//! never allowed by a rule; deny and ask rules still look inside it.
+//!
+//! Where a quote ends is the shell's own to say, so the rules are asked for the
+//! [`Shell`] the command is given to.
 //!
 //! Deny and ask rules also see a command with `env`, `timeout`, `stdbuf`, the
 //! keyword before it (`then rm …`) and the like taken off, and a program named
@@ -39,6 +43,23 @@ pub struct CommandRules {
     pub ask: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+}
+
+/// The shell a command is given to, whose reading of quotes and operators says
+/// where its parts end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shell {
+    /// `sh`, bash, zsh, fish and their kin.
+    Posix,
+    /// PowerShell or cmd.exe: which one a Windows machine answers with is its
+    /// setting, so a command is allowed only as both read it.
+    Windows,
+}
+
+impl Shell {
+    /// The one of the machine this runs on.
+    pub const HOST: Shell = if cfg!(windows) { Shell::Windows } else { Shell::Posix };
 }
 
 /// What the rules say about a command; the rule that said it.
@@ -78,22 +99,22 @@ impl CommandRules {
         Ok(())
     }
 
-    /// What the rules say about [command].
-    pub fn verdict(&self, command: &str) -> RuleVerdict {
-        let wide = candidates(command);
-        if let Some(r) = first_match(&self.deny, &wide) {
+    /// What the rules say about [command], given to [shell].
+    pub fn verdict(&self, command: &str, shell: Shell) -> RuleVerdict {
+        let wide = candidates(command, shell);
+        if let Some(r) = first_match(&self.deny, &wide, shell) {
             return RuleVerdict::Deny(r);
         }
-        if let Some(r) = first_match(&self.ask, &wide) {
+        if let Some(r) = first_match(&self.ask, &wide, shell) {
             return RuleVerdict::Ask(r);
         }
-        if self.allow.is_empty() || !allowable(command) {
+        if self.allow.is_empty() {
             return RuleVerdict::None;
         }
-        let Some(parts) = subcommands(command) else { return RuleVerdict::None };
+        let Some(parts) = parts(command, shell) else { return RuleVerdict::None };
         let mut by = None;
         for part in &parts {
-            let p = strip_wrappers(part, false);
+            let p = unwrapped(part, shell);
             match self.allow.iter().find(|r| matches(&pattern_of(r), &p)) {
                 Some(r) => by = by.or_else(|| Some(r.clone())),
                 None => return RuleVerdict::None,
@@ -111,13 +132,10 @@ impl CommandRules {
 /// when more follows a plain second word, otherwise word for word, wrappers
 /// (`sudo`) left off. `None` when one rule cannot allow it: a substitution or
 /// a write redirect, or more than one part.
-pub fn suggest(command: &str) -> Option<String> {
-    if !allowable(command) {
-        return None;
-    }
-    let parts = subcommands(command)?;
+pub fn suggest(command: &str, shell: Shell) -> Option<String> {
+    let parts = parts(command, shell)?;
     let [part] = parts.as_slice() else { return None };
-    let part = strip_wrappers(part, false);
+    let part = unwrapped(part, shell);
     let words: Vec<&str> = part.split_whitespace().collect();
     let plain = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:@+".contains(c)) && !w.starts_with('-');
     let wide = match words.as_slice() {
@@ -128,18 +146,31 @@ pub fn suggest(command: &str) -> Option<String> {
     [wide, Some(collapse(&part))]
         .into_iter()
         .flatten()
-        .find(|r| rules(r).check().is_ok() && matches!(rules(r).verdict(command), RuleVerdict::Allow(_)))
+        .find(|r| rules(r).check().is_ok() && matches!(rules(r).verdict(command, shell), RuleVerdict::Allow(_)))
 }
 
-fn first_match(rules: &[String], candidates: &[String]) -> Option<String> {
+/// [part] as an allow rule is held against it. `sudo`, `TZ=UTC` and the rest
+/// run nothing by themselves only where the shell is a POSIX one.
+fn unwrapped(part: &str, shell: Shell) -> String {
+    match shell {
+        Shell::Posix => strip_wrappers(part, false),
+        Shell::Windows => part.to_string(),
+    }
+}
+
+/// The first of the deny or ask [rules] one of [candidates] meets. A Windows
+/// shell knows no case in a program's name, and so neither do they.
+fn first_match(rules: &[String], candidates: &[String], shell: Shell) -> Option<String> {
+    let cased = |s: &str| if shell == Shell::Windows { s.to_lowercase() } else { s.to_string() };
+    let candidates: Vec<String> = candidates.iter().map(|c| cased(c)).collect();
     rules.iter().find(|r| {
-        let p = pattern_of(r);
+        let p = cased(&pattern_of(r));
         candidates.iter().any(|c| matches(&p, c))
     }).cloned()
 }
 
 /// A rule's pattern: `Bash(…)` and `run_command(…)` are taken off, a
-/// trailing `:*` is ` *`, runs of spaces are one.
+/// trailing `:*` is ` *`, runs of white space are one space.
 pub fn pattern_of(rule: &str) -> String {
     let mut r = rule.trim();
     for prefix in ["Bash(", "run_command("] {
@@ -189,18 +220,80 @@ fn glob(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Whether allow rules may see this command as its parts: nothing runs that
-/// the parts do not show, and nothing is written by redirection.
-fn allowable(command: &str) -> bool {
-    if command.contains("$(") || command.contains('`') || command.contains("<(") {
+/// Every command [command] runs when [shell] is given it, each as it is
+/// written, or `None` when they do not show all it does: one that cannot be
+/// taken apart ([`subcommands`]), runs or expands something out of sight,
+/// writes by redirection, or is read differently from one shell to the next.
+pub fn parts(command: &str, shell: Shell) -> Option<Vec<String>> {
+    if has_odd_space(command) {
+        return None;
+    }
+    match shell {
+        Shell::Posix if hides(command) || writes(command) => None,
+        Shell::Posix => subcommands(command),
+        Shell::Windows => windows_parts(command),
+    }
+}
+
+/// A character that separates words in one shell and belongs to them in
+/// another: `TZ=x␌df touch y` is `touch` to a POSIX shell, `df` to one that
+/// splits at a form feed. A carriage return is one unless it ends a line.
+fn is_odd_space(c: char, next: Option<char>) -> bool {
+    match c {
+        ' ' | '\t' | '\n' => false,
+        '\r' => next != Some('\n'),
+        _ => c.is_whitespace() || c.is_control(),
+    }
+}
+
+/// [command]'s characters, each with the one after it.
+fn with_next(command: &str) -> impl Iterator<Item = (char, Option<char>)> {
+    command.chars().zip(command.chars().skip(1).map(Some).chain([None]))
+}
+
+fn has_odd_space(command: &str) -> bool {
+    with_next(command).any(|(c, next)| is_odd_space(c, next))
+}
+
+/// [command] as every shell reads its white space: one text, or two when some
+/// of it parts words in one shell and belongs to them in another.
+fn readings(command: &str) -> Vec<String> {
+    if !has_odd_space(command) {
+        return vec![command.to_string()];
+    }
+    let read_as = |space: char, line_end: char| {
+        with_next(command)
+            .map(|(c, next)| match c {
+                _ if !is_odd_space(c, next) => c,
+                '\r' => line_end,
+                _ => space,
+            })
+            .collect()
+    };
+    vec![read_as(' ', '\n'), read_as('_', '_')]
+}
+
+/// Whether something runs, or is put together, that the text does not show as
+/// a command: a substitution, and any expansion but a variable's name
+/// (`${x@P}` and `$[x]` evaluate what is in `x`, `${ x; }` runs it). Looked for
+/// with the quotes taken out: `printf -v 'a[$''(x)]'` puts one together for a
+/// builtin that evaluates it.
+fn hides(command: &str) -> bool {
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{[A-Za-z0-9_]+\}").unwrap());
+    let bare: String = command.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
+    let left = NAMED.replace_all(&bare, "\x00");
+    ["$(", "${", "$[", "`", "<("].iter().any(|s| left.contains(s))
+}
+
+/// Whether a redirection writes, in a command that is not looked at closer: any
+/// `>`, but for the redirections that write no file.
+fn writes(command: &str) -> bool {
+    if !command.contains('>') {
         return false;
     }
-    if !command.contains('>') {
-        return true;
-    }
-    // The redirections that write no file: to `/dev/null`, and a descriptor
-    // copied to another (`2>&1`). Each to its end, or it is the start of a name
-    // (`>&1x` writes `1x`); what follows is looked at too (`2>&1>/tmp/x`).
+    // To `/dev/null`, and a descriptor copied to another (`2>&1`). Each to its
+    // end, or it is the start of a name (`>&1x` writes `1x`); what follows is
+    // looked at too (`2>&1>/tmp/x`).
     // Replacing one match at a time with a NUL sentinel handles adjacent
     // redirections (`2>&1>/dev/null`, `2>&1>>/dev/null`) without splitting `>>`
     // or gluing surrounding tokens (`>2>&1 /dev/null`, `>/dev/null2>&1`).
@@ -210,7 +303,55 @@ fn allowable(command: &str) -> bool {
     while let Some(m) = HARMLESS.captures(&left).and_then(|c| c.get(1)) {
         left.replace_range(m.range(), "\x00");
     }
-    !left.contains('>')
+    left.contains('>')
+}
+
+/// [parts] for PowerShell and cmd.exe at once: a quote in one is a plain
+/// character or an escape in the other, so a quoted text may hold nothing
+/// either would act on. A `\` escapes nothing in both.
+fn windows_parts(command: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut pending_operator = false;
+    for c in command.chars() {
+        match c {
+            // An escape, a variable's text put in before cmd.exe reads the
+            // line, a block, a redirection, a comment; and the typographic
+            // quotes, which PowerShell takes for quotes.
+            '`' | '^' | '%' | '(' | ')' | '{' | '}' | '<' | '>' | '#' | '\u{2018}'..='\u{201e}' => return None,
+            ';' | '|' | '&' | '\n' | '\r' => {
+                if quote.is_some() {
+                    return None;
+                }
+                let part = cur.trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                    pending_operator = matches!(c, '|' | '&');
+                } else if matches!(c, '|' | '&') && !pending_operator {
+                    return None;
+                }
+                cur.clear();
+                continue;
+            }
+            '"' if quote == Some('\'') => return None,
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            pending_operator = false;
+        }
+        cur.push(c);
+    }
+    if quote.is_some() || pending_operator {
+        return None;
+    }
+    let part = cur.trim();
+    if !part.is_empty() {
+        out.push(part.to_string());
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The commands in [command], quotes respected; `None` when it cannot be
@@ -269,8 +410,22 @@ pub fn subcommands(command: &str) -> Option<Vec<String>> {
                 }
             }
             '(' | ')' | '{' | '}' => return None,
-            '#' if cur.is_empty() || last.is_some_and(|l| l.is_whitespace() || matches!(l, '<' | '>' | '&')) => return None,
-            '<' if last == Some('<') && chars.peek() != Some(&'<') && !cur.ends_with("<<") => return None,
+            // After an escaped space too: fish then ends a quote in the word with
+            // the line, and runs the next.
+            '#' if cur.is_empty() || cur.ends_with(char::is_whitespace) || matches!(last, Some('<' | '>' | '&')) => return None,
+            // A whole run at once: `<<<` gives a text, `<<` starts a
+            // here-document, also after a `<` that is escaped (`\<<<EOF`).
+            '<' => {
+                let mut run = 1;
+                cur.push(c);
+                while chars.next_if_eq(&'<').is_some() {
+                    cur.push('<');
+                    run += 1;
+                }
+                if !matches!(run, 1 | 3) {
+                    return None;
+                }
+            }
             ';' | '\n' | '\r' | '|' | '&' => {
                 // `2>&1`, `>&2`: a redirection, not an operator.
                 if c == '&' && matches!(last, Some('>' | '<')) {
@@ -324,6 +479,14 @@ static WIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||\|&|[;|&\r\
 /// quote, an expansion) is left out. What runs inside `sh -c '…'`, a script
 /// or `eval` is not seen: those are `sh`, `bash`, `eval`.
 pub fn programs(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for reading in readings(command) {
+        programs_of(&reading, &mut out);
+    }
+    out
+}
+
+fn programs_of(command: &str, out: &mut Vec<String>) {
     // A substitution runs a program wherever it is written, quotes included.
     let substitutes = ["$(", "`", "<(", ">("].iter().any(|s| command.contains(s));
     let parts = subcommands(command)
@@ -336,7 +499,6 @@ pub fn programs(command: &str) -> Vec<String> {
             && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+@:".contains(c));
         ok.then(|| w.to_owned())
     };
-    let mut out: Vec<String> = Vec::new();
     for part in parts {
         let (words, _) = split_words(&part);
         let assigned = |w: &&str| w.split_once('=').is_some_and(|(n, _)| is_env_name(n));
@@ -349,13 +511,19 @@ pub fn programs(command: &str) -> Vec<String> {
             }
         }
     }
-    out
 }
 
 /// Every text a deny or ask rule should be held against: the parts, the
 /// parts of what is inside a substitution or subshell, without and with
-/// their wrappers, and the whole line.
-fn candidates(command: &str) -> Vec<String> {
+/// their wrappers, and the whole line; for every way its white space is read.
+fn candidates(command: &str, shell: Shell) -> Vec<String> {
+    let mut out: Vec<String> = readings(command).iter().flat_map(|r| candidates_of(r, shell)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn candidates_of(command: &str, shell: Shell) -> Vec<String> {
     let mut out = vec![collapse(command)];
     for part in WIDE.split(command).chain(subcommands(command).unwrap_or_default().iter().map(String::as_str)) {
         let p = collapse(part);
@@ -365,24 +533,42 @@ fn candidates(command: &str) -> Vec<String> {
         let bare = collapse(&strip_wrappers(part, true));
         // A program named by its path, by its name too: `/bin/rm` meets
         // `rm *`. Only more texts to check; allow rules never see these.
-        if let Some((first, rest)) = bare.split_once(' ').or(Some((bare.as_str(), "")))
-            && let Some((_, name)) = first.rsplit_once('/')
-            && !name.is_empty()
-        {
+        let (first, rest) = bare.split_once(' ').unwrap_or((&bare, ""));
+        let name = program_name(first, shell);
+        if !name.is_empty() && name != first {
             out.push(collapse(&format!("{name} {rest}")));
         }
         out.push(p);
         out.push(bare);
     }
-    out.sort();
-    out.dedup();
     out
+}
+
+/// The program [word] runs, its path left off; on Windows, what marks it a
+/// program too (`C:\Windows\System32\reg.exe` is `reg`).
+fn program_name(word: &str, shell: Shell) -> &str {
+    match shell {
+        Shell::Posix => word.rsplit('/').next().unwrap_or(word),
+        Shell::Windows => {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+            match name.rsplit_once('.') {
+                Some((stem, end)) if ["exe", "com", "cmd", "bat"].iter().any(|e| end.eq_ignore_ascii_case(e)) => stem,
+                _ => name,
+            }
+        }
+    }
 }
 
 fn is_env_name(name: &str) -> bool {
     !name.is_empty()
         && !name.as_bytes()[0].is_ascii_digit()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// What a shell's words end at. Any other white space belongs to the word it is
+/// in (see [`is_odd_space`]).
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// Split a command into shell words, keeping quoted spans and backslash-escaped
@@ -392,7 +578,7 @@ fn split_words(s: &str) -> (Vec<&str>, bool) {
     let mut chars = s.char_indices().peekable();
     let mut unclosed = false;
     while let Some(&(start, c)) = chars.peek() {
-        if c.is_whitespace() {
+        if is_blank(c) {
             chars.next();
             continue;
         }
@@ -405,7 +591,7 @@ fn split_words(s: &str) -> (Vec<&str>, bool) {
                 } else if c == '\\' && q == '"' {
                     chars.next();
                 }
-            } else if c.is_whitespace() {
+            } else if is_blank(c) {
                 end = i;
                 break;
             } else if matches!(c, '\'' | '"') {
@@ -546,6 +732,7 @@ pub fn strip_wrappers(part: &str, any_env: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::Shell::{Posix, Windows};
     use super::*;
 
     #[test]
@@ -579,17 +766,17 @@ mod tests {
 
     #[test]
     fn always_allow_offers_one_rule_that_covers_the_change() {
-        assert_eq!(suggest("sudo systemctl restart nginx").as_deref(), Some("systemctl restart *"));
-        assert_eq!(suggest("apt-get install -y htop").as_deref(), Some("apt-get install *"));
+        assert_eq!(suggest("sudo systemctl restart nginx", Posix).as_deref(), Some("systemctl restart *"));
+        assert_eq!(suggest("apt-get install -y htop", Posix).as_deref(), Some("apt-get install *"));
         // A flag second, or two words: word for word.
-        assert_eq!(suggest("apt-get -y install htop").as_deref(), Some("apt-get -y install htop"));
-        assert_eq!(suggest("systemctl daemon-reload").as_deref(), Some("systemctl daemon-reload"));
-        assert_eq!(suggest("ls /").as_deref(), Some("ls /"));
+        assert_eq!(suggest("apt-get -y install htop", Posix).as_deref(), Some("apt-get -y install htop"));
+        assert_eq!(suggest("systemctl daemon-reload", Posix).as_deref(), Some("systemctl daemon-reload"));
+        assert_eq!(suggest("ls /", Posix).as_deref(), Some("ls /"));
         // What one allow rule could never cover: a read in a chain needs a
         // rule too.
-        assert_eq!(suggest("cat /etc/nginx/nginx.conf && systemctl reload nginx"), None);
-        assert_eq!(suggest("echo $(id) > /tmp/x"), None);
-        assert_eq!(suggest("touch a && rm b"), None);
+        assert_eq!(suggest("cat /etc/nginx/nginx.conf && systemctl reload nginx", Posix), None);
+        assert_eq!(suggest("echo $(id) > /tmp/x", Posix), None);
+        assert_eq!(suggest("touch a && rm b", Posix), None);
     }
 
     fn rules(allow: &[&str], ask: &[&str], deny: &[&str]) -> CommandRules {
@@ -633,29 +820,29 @@ mod tests {
     #[test]
     fn deny_then_ask_then_allow() {
         let r = rules(&["aws *"], &["aws s3 rm *"], &["aws iam *"]);
-        assert_eq!(r.verdict("aws iam list-users"), RuleVerdict::Deny("aws iam *".into()));
-        assert_eq!(r.verdict("aws s3 rm s3://b/x"), RuleVerdict::Ask("aws s3 rm *".into()));
-        assert_eq!(r.verdict("aws s3 ls"), RuleVerdict::Allow("aws *".into()));
-        assert_eq!(r.verdict("gcloud x"), RuleVerdict::None);
+        assert_eq!(r.verdict("aws iam list-users", Posix), RuleVerdict::Deny("aws iam *".into()));
+        assert_eq!(r.verdict("aws s3 rm s3://b/x", Posix), RuleVerdict::Ask("aws s3 rm *".into()));
+        assert_eq!(r.verdict("aws s3 ls", Posix), RuleVerdict::Allow("aws *".into()));
+        assert_eq!(r.verdict("gcloud x", Posix), RuleVerdict::None);
     }
 
     #[test]
     fn deny_and_ask_look_into_every_part() {
         let r = rules(&[], &["git clean *"], &["rm *"]);
-        assert_eq!(r.verdict("cd /tmp && git clean -f"), RuleVerdict::Ask("git clean *".into()));
-        assert_eq!(r.verdict("echo \"$(git clean -f)\""), RuleVerdict::Ask("git clean *".into()));
-        assert_eq!(r.verdict("FOO=bar rm -rf tmp/"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("timeout 5 rm x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("sudo rm x"), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("cd /tmp && git clean -f", Posix), RuleVerdict::Ask("git clean *".into()));
+        assert_eq!(r.verdict("echo \"$(git clean -f)\"", Posix), RuleVerdict::Ask("git clean *".into()));
+        assert_eq!(r.verdict("FOO=bar rm -rf tmp/", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("timeout 5 rm x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("sudo rm x", Posix), RuleVerdict::Deny("rm *".into()));
         // What runs rm under another name, for deny and ask.
-        assert_eq!(r.verdict("env rm x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("env -i FOO=1 rm x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("timeout -s KILL 5 rm x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("stdbuf -o L rm x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("/bin/rm -rf x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("sudo -n rm x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("sudo -u root rm x"), RuleVerdict::Deny("rm *".into()));
-        assert_eq!(r.verdict("cd / && /usr/bin/git clean -fd"), RuleVerdict::Ask("git clean *".into()));
+        assert_eq!(r.verdict("env rm x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("env -i FOO=1 rm x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("timeout -s KILL 5 rm x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("stdbuf -o L rm x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("/bin/rm -rf x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("sudo -n rm x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("sudo -u root rm x", Posix), RuleVerdict::Deny("rm *".into()));
+        assert_eq!(r.verdict("cd / && /usr/bin/git clean -fd", Posix), RuleVerdict::Ask("git clean *".into()));
         // After a keyword of the shell, quoted env assignments, or exec/coproc forms.
         for c in [
             "for d in a; do rm -rf $d; done",
@@ -687,33 +874,33 @@ mod tests {
             r#"sudo -p "Enter password: " rm -rf /srv"#,
             "sudo -u root -- rm -rf /srv",
         ] {
-            assert_eq!(r.verdict(c), RuleVerdict::Deny("rm *".into()), "{c}");
+            assert_eq!(r.verdict(c, Posix), RuleVerdict::Deny("rm *".into()), "{c}");
         }
         // Never more for allow: a path or env is not what the rule names.
         let a = rules(&["rm *"], &[], &[]);
-        assert_eq!(a.verdict("/bin/rm x"), RuleVerdict::None);
-        assert_eq!(a.verdict("env FOO=1 rm x"), RuleVerdict::None);
-        assert_eq!(a.verdict("sudo -u root rm x"), RuleVerdict::None);
+        assert_eq!(a.verdict("/bin/rm x", Posix), RuleVerdict::None);
+        assert_eq!(a.verdict("env FOO=1 rm x", Posix), RuleVerdict::None);
+        assert_eq!(a.verdict("sudo -u root rm x", Posix), RuleVerdict::None);
     }
 
     #[test]
     fn allow_must_cover_every_part_it_can_see() {
         let r = rules(&["systemctl restart *"], &[], &[]);
-        assert_eq!(r.verdict("systemctl restart nginx"), RuleVerdict::Allow("systemctl restart *".into()));
+        assert_eq!(r.verdict("systemctl restart nginx", Posix), RuleVerdict::Allow("systemctl restart *".into()));
         // A read beside it needs a rule as well.
-        assert_eq!(r.verdict("systemctl restart nginx && systemctl status nginx"), RuleVerdict::None);
-        assert_eq!(r.verdict("systemctl restart nginx && touch /x"), RuleVerdict::None);
-        assert_eq!(r.verdict("systemctl restart $(cat /x)"), RuleVerdict::None);
-        assert_eq!(r.verdict("systemctl restart nginx > /etc/x"), RuleVerdict::None);
-        assert_eq!(r.verdict("systemctl restart nginx 2>/dev/null"), RuleVerdict::Allow("systemctl restart *".into()));
+        assert_eq!(r.verdict("systemctl restart nginx && systemctl status nginx", Posix), RuleVerdict::None);
+        assert_eq!(r.verdict("systemctl restart nginx && touch /x", Posix), RuleVerdict::None);
+        assert_eq!(r.verdict("systemctl restart $(cat /x)", Posix), RuleVerdict::None);
+        assert_eq!(r.verdict("systemctl restart nginx > /etc/x", Posix), RuleVerdict::None);
+        assert_eq!(r.verdict("systemctl restart nginx 2>/dev/null", Posix), RuleVerdict::Allow("systemctl restart *".into()));
         // A write after a copied descriptor is still a write.
         let e = rules(&["echo *"], &[], &[]);
-        assert_eq!(e.verdict("echo ok 2>&1"), RuleVerdict::Allow("echo *".into()));
-        assert_eq!(e.verdict("echo ok 2>&1>/tmp/important"), RuleVerdict::None);
-        assert_eq!(e.verdict("echo ok &>/tmp/x"), RuleVerdict::None);
-        assert_eq!(e.verdict("echo ok >&/tmp/x"), RuleVerdict::None);
-        assert_eq!(r.verdict("FOO=1 systemctl restart nginx"), RuleVerdict::None);
-        assert_eq!(r.verdict("ls"), RuleVerdict::None);
+        assert_eq!(e.verdict("echo ok 2>&1", Posix), RuleVerdict::Allow("echo *".into()));
+        assert_eq!(e.verdict("echo ok 2>&1>/tmp/important", Posix), RuleVerdict::None);
+        assert_eq!(e.verdict("echo ok &>/tmp/x", Posix), RuleVerdict::None);
+        assert_eq!(e.verdict("echo ok >&/tmp/x", Posix), RuleVerdict::None);
+        assert_eq!(r.verdict("FOO=1 systemctl restart nginx", Posix), RuleVerdict::None);
+        assert_eq!(r.verdict("ls", Posix), RuleVerdict::None);
     }
 
     #[test]
@@ -724,6 +911,7 @@ mod tests {
             "df -h # '\nrm -rf /srv\n#'",
             "df -h #'\nrm -rf /srv\n#'",
             "df -h;#'\nrm -rf /srv\n#'",
+            "df -h\\ #'\nrm -rf /srv\n#'",
             // Escaped where bash reads it, and not where dash does.
             r"df $'\'' ; rm -rf /srv #'",
             r"echo '\'' ; rm -rf /srv #'",
@@ -764,8 +952,25 @@ mod tests {
             "nice -n '5 df -h' /tmp/evil",
             "stdbuf -o 'L df -h' /tmp/evil",
             "timeout 30' df -h' /tmp/evil",
+            // A here-document after a `<` that is escaped or quoted.
+            "echo \\<<<EOF\necho '\nEOF\nrm -rf /srv\necho '",
+            "echo ''<<EOF\necho '\nEOF\nrm -rf /srv\necho '",
+            "cat <<<<EOF\ncat '\nEOF\nrm -rf /srv\ncat '",
+            // White space a POSIX shell keeps in the word: `rm` is what runs.
+            "TZ=x\u{c}df rm -rf /srv",
+            "TZ=x\u{b}df rm -rf /srv",
+            "TZ=x\u{a0}df rm -rf /srv",
+            "TZ=x\u{2028}df rm -rf /srv",
+            "TZ=x\rdf rm -rf /srv",
+            // What an expansion puts together, evaluates or runs.
+            r#"df "${x:=\$}" "${y:=${x}(rm -rf /srv)}" "${y@P}""#,
+            r#"df "${y:=a[\$""(rm -rf /srv)]}" "$[y]""#,
+            r#"df "${y:=a[\$""(rm -rf /srv)]}" "${z[y]}""#,
+            "df \"${ rm -rf /srv; }\"",
+            "df \"${| rm -rf /srv; }\"",
+            "echo 'a[$''(rm -rf /srv)]'",
         ] {
-            assert_eq!(r.verdict(c), RuleVerdict::None, "{c}");
+            assert_eq!(r.verdict(c, Posix), RuleVerdict::None, "{c}");
         }
         for c in [
             "echo a#b c",
@@ -791,8 +996,13 @@ mod tests {
             "PAGER=\"\" cat x",
             "LANG='en_US.UTF-8' df -h",
             "LANG=\"C.UTF-8\" df -h",
+            "df -h\r\ndf -i\r\n",
+            "df -h \\\t",
+            "echo \"${HOME}/x\" \"$HOME\" '$1'",
+            "echo \"say \\\"hi\\\"\" 'a|b;c'",
+            "cat 0<<<text",
         ] {
-            assert!(matches!(r.verdict(c), RuleVerdict::Allow(_)), "{c}");
+            assert!(matches!(r.verdict(c, Posix), RuleVerdict::Allow(_)), "{c}");
         }
     }
 
@@ -802,5 +1012,58 @@ mod tests {
         assert!(rules(&["* --version"], &[], &[]).check().is_err());
         assert!(rules(&[], &[], &["*"]).check().is_ok());
         assert!(rules(&[""], &[], &[]).check().is_err());
+    }
+
+    #[test]
+    fn a_denied_program_is_found_however_white_space_is_read() {
+        let r = rules(&["df *"], &[], &["rm *"]);
+        for c in ["TZ=x\u{c}df rm -rf /srv", "TZ=x\u{a0}df rm -rf /srv", "TZ=x\rdf rm x", "df -h\u{c}; rm x", "rm\u{a0}x", "echo x\rrm x"] {
+            assert_eq!(r.verdict(c, Posix), RuleVerdict::Deny("rm *".into()), "{c:?}");
+        }
+        assert_eq!(programs("TZ=x\u{c}df rm -rf /srv"), ["df", "rm"]);
+    }
+
+    #[test]
+    fn a_windows_command_is_allowed_only_as_both_its_shells_read_it() {
+        let r = rules(&["echo *", "dir *", "Get-Service *"], &[], &["del *", "Remove-Item *", "reg *"]);
+        for c in [
+            // PowerShell has no `\\` escape: the text ends at the second quote.
+            "echo \"\\\" ; rd C:\\srv #\"",
+            "echo \"\\\" ; rd C:\\srv ; \"",
+            // cmd.exe has no `'` quote, and `^` takes a `\"` its meaning.
+            "echo ' & rd C:\\srv\\x & '",
+            "echo ^\" & rd C:\\srv & ^\"",
+            "echo \"a & rd C:\\srv\"",
+            "echo '\"' ; rd x ; '\"'",
+            // The typographic quotes end a text in PowerShell.
+            "echo \"\u{201d}; rd x; \u{201c}\"",
+            "echo %X%",
+            "echo $(rd x)",
+            "echo (rd x)",
+            "echo x > C:\\y",
+            "echo x`; rd y",
+            "echo x; rd y",
+            "echo x | rd",
+            "& rd x",
+            "echo x &",
+            "echo\u{a0}x",
+            "TZ=x dir y",
+        ] {
+            assert_eq!(r.verdict(c, Windows), RuleVerdict::None, "{c}");
+        }
+        for c in [
+            r"dir C:\srv",
+            r#"dir "C:\Program Files\""#,
+            r"dir 'C:\Program Files\' | echo x",
+            r#"echo "it's" $env:TEMP"#,
+            "Get-Service -Name 'a b'; dir x\r\necho y && echo z",
+        ] {
+            assert!(matches!(r.verdict(c, Windows), RuleVerdict::Allow(_)), "{c}");
+        }
+        for c in ["DEL x", "remove-item x", r"C:\Windows\System32\REG.exe delete HKLM\x", "echo x & Del y"] {
+            assert!(matches!(r.verdict(c, Windows), RuleVerdict::Deny(_)), "{c}");
+        }
+        assert_eq!(suggest("Restart-Service -Name nginx", Windows).as_deref(), Some("Restart-Service -Name nginx"));
+        assert_eq!(suggest("echo \"\\\" ; rd x #\"", Windows), None);
     }
 }
