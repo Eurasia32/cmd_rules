@@ -256,8 +256,9 @@ fn has_odd_space(command: &str) -> bool {
 }
 
 /// [command] as every shell reads its white space: one text, or two when some
-/// of it parts words in one shell and belongs to them in another.
-fn readings(command: &str) -> Vec<String> {
+/// of it parts words in one shell and belongs to them in another. What a
+/// command may do is the worse of the two.
+pub fn readings(command: &str) -> Vec<String> {
     if !has_odd_space(command) {
         return vec![command.to_string()];
     }
