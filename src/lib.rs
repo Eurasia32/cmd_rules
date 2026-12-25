@@ -192,13 +192,25 @@ fn glob(pattern: &str, text: &str) -> bool {
 /// Whether allow rules may see this command as its parts: nothing runs that
 /// the parts do not show, and nothing is written by redirection.
 fn allowable(command: &str) -> bool {
+    if command.contains("$(") || command.contains('`') || command.contains("<(") {
+        return false;
+    }
+    if !command.contains('>') {
+        return true;
+    }
     // The redirections that write no file: to `/dev/null`, and a descriptor
     // copied to another (`2>&1`). Each to its end, or it is the start of a name
     // (`>&1x` writes `1x`); what follows is looked at too (`2>&1>/tmp/x`).
+    // Replacing one match at a time with a NUL sentinel handles adjacent
+    // redirections (`2>&1>/dev/null`, `2>&1>>/dev/null`) without splitting `>>`
+    // or gluing surrounding tokens (`>2>&1 /dev/null`, `>/dev/null2>&1`).
     static HARMLESS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[0-9]*(?:>>?\s*/dev/null|>&\s*(?:[0-9]+|-))(\s|[;|&<>]|$)").unwrap());
-    let left = HARMLESS.replace_all(command, "$1");
-    !(command.contains("$(") || command.contains('`') || command.contains("<(") || left.contains('>'))
+        LazyLock::new(|| Regex::new(r"([0-9]*(?:>>?[ \t]*/dev/null|>&[ \t]*(?:[0-9]+|-)))(?:\s|[;|&<>]|$)").unwrap());
+    let mut left = command.to_string();
+    while let Some(m) = HARMLESS.captures(&left).and_then(|c| c.get(1)) {
+        left.replace_range(m.range(), "\x00");
+    }
+    !left.contains('>')
 }
 
 /// The commands in [command], quotes respected; `None` when it cannot be
@@ -226,11 +238,15 @@ pub fn subcommands(command: &str) -> Option<Vec<String>> {
             }
             if c == q {
                 quote = None;
-            } else if c == '\\'
-                && q == '"'
-                && let Some(n) = chars.next()
-            {
-                cur.push(n);
+            } else if c == '\\' && q == '"' {
+                // Backslash-newline is a line continuation inside double quotes too,
+                // which can splice `$(` across lines.
+                if matches!(chars.peek(), Some('\n' | '\r')) {
+                    return None;
+                }
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
             }
             continue;
         }
@@ -241,6 +257,11 @@ pub fn subcommands(command: &str) -> Option<Vec<String>> {
                 cur.push(c);
             }
             '\\' => {
+                // Backslash-newline is removed before lexing, so it can splice
+                // `#`, `<<`, `$(`, etc. across lines.
+                if matches!(chars.peek(), Some('\n' | '\r')) {
+                    return None;
+                }
                 cur.push(c);
                 before = None;
                 if let Some(n) = chars.next() {
@@ -317,10 +338,11 @@ pub fn programs(command: &str) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     for part in parts {
-        let part = collapse(&part);
-        let assigned = |w: &&str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        let sudo = part.split_whitespace().find(|w| !assigned(w)) == Some("sudo");
-        let program = strip_wrappers(&part, true).split_whitespace().next().and_then(name);
+        let (words, _) = split_words(&part);
+        let assigned = |w: &&str| w.split_once('=').is_some_and(|(n, _)| is_env_name(n));
+        let sudo = words.iter().find(|w| !assigned(w)) == Some(&"sudo");
+        let bare = strip_wrappers(&part, true);
+        let program = split_words(&bare).0.first().copied().and_then(name);
         for found in [sudo.then(|| "sudo".to_owned()), program].into_iter().flatten() {
             if !out.contains(&found) {
                 out.push(found);
@@ -340,7 +362,7 @@ fn candidates(command: &str) -> Vec<String> {
         if p.is_empty() {
             continue;
         }
-        let bare = strip_wrappers(&p, true);
+        let bare = collapse(&strip_wrappers(part, true));
         // A program named by its path, by its name too: `/bin/rm` meets
         // `rm *`. Only more texts to check; allow rules never see these.
         if let Some((first, rest)) = bare.split_once(' ').or(Some((bare.as_str(), "")))
@@ -357,6 +379,49 @@ fn candidates(command: &str) -> Vec<String> {
     out
 }
 
+fn is_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Split a command into shell words, keeping quoted spans and backslash-escaped
+/// characters inside the same word. Also reports whether a quote was left open.
+fn split_words(s: &str) -> (Vec<&str>, bool) {
+    let mut words = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    let mut unclosed = false;
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut quote: Option<char> = None;
+        let mut end = s.len();
+        while let Some((i, c)) = chars.next() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    chars.next();
+                }
+            } else if c.is_whitespace() {
+                end = i;
+                break;
+            } else if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if c == '\\' {
+                chars.next();
+            }
+        }
+        if quote.is_some() {
+            unclosed = true;
+        }
+        words.push(&s[start..end]);
+    }
+    (words, unclosed)
+}
+
 /// Environment assignments a rule may look past when it allows: they change
 /// how a command speaks, not what it does.
 const SAFE_ENV: &[&str] = &["LANG", "LANGUAGE", "TZ", "NO_COLOR", "TERM", "COLUMNS", "LINES", "DEBIAN_FRONTEND"];
@@ -370,16 +435,18 @@ const PAGERS: &[&str] = &["PAGER", "SYSTEMD_PAGER"];
 /// that is `cat`).
 ///
 /// [any_env] for a text that is only checked, never allowed: every assignment
-/// goes, and so do `env`, the options of `sudo`, `exec` and the shell's keyword
-/// before a command (`do`, `then`, `!`).
+/// goes, and so do `env`, the options of `sudo` and `exec`, and the shell's
+/// keyword before a command (`do`, `then`, `!`, `coproc`).
 pub fn strip_wrappers(part: &str, any_env: bool) -> String {
-    let mut words: Vec<&str> = part.split_whitespace().collect();
+    let (mut words, unclosed) = split_words(part);
+    if !any_env && unclosed {
+        return words.join(" ");
+    }
     while let Some(first) = words.first().copied() {
         let took = if let Some((name, value)) = first.split_once('=')
-            && !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && is_env_name(name)
         {
-            let plain = PAGERS.contains(&name) && matches!(value.trim_matches(['\'', '"']), "" | "cat");
+            let plain = PAGERS.contains(&name) && matches!(value, "" | "cat" | "''" | "\"\"" | "'cat'" | "\"cat\"");
             if any_env || plain || SAFE_ENV.contains(&name) || name.starts_with("LC_") { 1 } else { 0 }
         } else {
             match first {
@@ -388,6 +455,10 @@ pub fn strip_wrappers(part: &str, any_env: bool) -> String {
                 "sudo" if any_env => {
                     let mut n = 1;
                     while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        }
                         n += if matches!(*w, "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-r" | "-t" | "-T" | "-U") { 2 } else { 1 };
                     }
                     n
@@ -396,14 +467,44 @@ pub fn strip_wrappers(part: &str, any_env: bool) -> String {
                     // `command -v` looks a command up; it does not run one.
                     if first == "command" && words.get(1).is_some_and(|w| w.starts_with('-')) { 0 } else { 1 }
                 }
-                "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "exec" | "coproc" if any_env => 1,
+                "exec" if any_env => {
+                    let mut n = 1;
+                    while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        }
+                        let takes_arg = *w == "-a"
+                            || (w.len() > 2
+                                && w.ends_with('a')
+                                && w[1..w.len() - 1].chars().all(|c| c == 'c' || c == 'l'));
+                        n += if takes_arg { 2 } else { 1 };
+                    }
+                    n
+                }
+                "coproc" if any_env => {
+                    // Bash accepts `coproc NAME <compound>` (e.g. `coproc p while …`);
+                    // for a simple command the word right after `coproc` is the command.
+                    if words.len() > 3
+                        && words.get(1).is_some_and(|w| is_env_name(w))
+                        && words.get(2).is_some_and(|w| matches!(*w, "if" | "while" | "until"))
+                    {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" if any_env => 1,
                 "xargs" if words.get(1).is_some_and(|w| !w.starts_with('-')) => 1,
                 // Only where more texts are checked (deny, ask): `env` may
                 // set anything.
                 "env" if any_env => {
                     let mut n = 1;
                     while let Some(w) = words.get(n) {
-                        if *w == "-u" || *w == "--unset" || *w == "-C" || *w == "--chdir" {
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        } else if *w == "-u" || *w == "--unset" || *w == "-C" || *w == "--chdir" {
                             n += 2;
                         } else if w.starts_with('-') || w.contains('=') {
                             n += 1;
@@ -451,6 +552,7 @@ mod tests {
     fn a_command_is_named_by_its_programs_and_nothing_it_was_given() {
         assert_eq!(programs("set -e\ndocker compose pull\ndocker compose up -d"), ["set", "docker"]);
         assert_eq!(programs("PASSWORD=x mysql -u root -px db < dump.sql"), ["mysql"]);
+        assert_eq!(programs("PASSWORD='a b' sudo -u www rm -rf /srv/cache"), ["sudo", "rm"]);
         assert_eq!(programs("sudo -u www rm -rf /srv/cache"), ["sudo", "rm"]);
         assert_eq!(programs("/opt/tools/bin/backup --key k && timeout 30 curl -s x"), ["backup", "curl"]);
         // Not taken apart by quotes: split at every bracket instead.
@@ -524,6 +626,8 @@ mod tests {
         assert_eq!(strip_wrappers("FOO=1 rm x", false), "FOO=1 rm x");
         assert_eq!(strip_wrappers("FOO=1 rm x", true), "rm x");
         assert_eq!(strip_wrappers("command -v ls", false), "command -v ls");
+        assert_eq!(strip_wrappers("PAGER='cat /tmp/evil", false), "PAGER='cat /tmp/evil");
+        assert_eq!(strip_wrappers("LANG='x /tmp/evil", false), "LANG='x /tmp/evil");
     }
 
     #[test]
@@ -552,8 +656,37 @@ mod tests {
         assert_eq!(r.verdict("sudo -n rm x"), RuleVerdict::Deny("rm *".into()));
         assert_eq!(r.verdict("sudo -u root rm x"), RuleVerdict::Deny("rm *".into()));
         assert_eq!(r.verdict("cd / && /usr/bin/git clean -fd"), RuleVerdict::Ask("git clean *".into()));
-        // After a keyword of the shell.
-        for c in ["for d in a; do rm -rf $d; done", "if true; then rm x; fi", "if false\nthen :\nelse rm x\nfi", "while rm x; do :; done", "! rm x", "exec rm x"] {
+        // After a keyword of the shell, quoted env assignments, or exec/coproc forms.
+        for c in [
+            "for d in a; do rm -rf $d; done",
+            "if true; then rm x; fi",
+            "if false\nthen :\nelse rm x\nfi",
+            "while rm x; do :; done",
+            "! rm x",
+            "exec rm x",
+            "exec -a foo rm -rf /",
+            "exec -c rm -rf /",
+            "exec -l rm -rf /",
+            "exec -cl -a foo rm -rf /",
+            "exec -ca foo rm -rf /",
+            "exec -afoo rm -rf /",
+            "exec -a 'foo bar' -- rm -rf /",
+            "exec -- rm -rf /",
+            "coproc rm -rf /",
+            "coproc p { rm -rf /; }",
+            "coproc p (rm -rf /)",
+            "coproc p while rm -rf /; do :; done",
+            "coproc p if rm -rf /; then :; fi",
+            "coproc p until rm -rf /; do :; done",
+            r#"LANG="a ls '" rm -rf /srv"#,
+            "FOO='a b' rm -rf /srv",
+            r"FOO=a\ b rm -rf /srv",
+            r"FOO=a\  rm -rf /srv",
+            r#"env FOO="a b" rm -rf /srv"#,
+            "env -- rm -rf /srv",
+            r#"sudo -p "Enter password: " rm -rf /srv"#,
+            "sudo -u root -- rm -rf /srv",
+        ] {
             assert_eq!(r.verdict(c), RuleVerdict::Deny("rm *".into()), "{c}");
         }
         // Never more for allow: a path or env is not what the rule names.
@@ -597,6 +730,12 @@ mod tests {
             // Nor in a here-document.
             "cat <<EOF\ncat '\nEOF\nrm -rf /srv\ncat '",
             "cat <<-'EOF'\ncat \"\n\tEOF\nrm -rf /srv\ncat \"",
+            // Line continuations can splice comments, here-documents, or `$(`.
+            "df -h \\\n#'\ntouch /tmp/pwned\n#'",
+            "df -h \\\r\n#'\ntouch /tmp/pwned\n#'",
+            "cat <\\\n<EOF\ncat '\nEOF\ntouch /tmp/pwned\ncat '",
+            "echo \"$\\\n(touch /tmp/pwned)\"",
+            "echo \"$\\\r\n(touch /tmp/pwned)\"",
             // Writes.
             "echo '* * * * * root id '#12>/etc/cron.d/x",
             "echo x 12>/etc/x",
@@ -605,9 +744,26 @@ mod tests {
             "echo x >/dev/null.d/x",
             "echo x >| /etc/x",
             "echo x <> /etc/x",
+            "echo x 2>&1>/tmp/out",
+            "echo x 2>&1>/dev/null>/tmp/out",
+            "echo x 2>&1>/dev/null.d/x",
+            "echo x >/dev/null2>&1",
+            "echo x >2>&1 /dev/null",
+            "echo x > 2>&1 /dev/null",
+            "echo x >&-2>/dev/null",
             // A `>` that is an argument, then the background.
             r"echo \>&2to3 -w x.py",
+            // Quoted/escaped env assignments and wrapper args must not smuggle commands.
             "PAGER='rm -rf /srv' cat x",
+            "PAGER='cat cat /etc/hosts' /tmp/evil",
+            "PAGER=' cat /etc/hosts' /tmp/evil",
+            "PAGER=\"'cat'\" cat /etc/hosts",
+            "LANG='x df -h' /tmp/evil",
+            "LANG=\"x df -h\" /tmp/evil",
+            r"LC_ALL=x\ df\ -h /tmp/evil",
+            "nice -n '5 df -h' /tmp/evil",
+            "stdbuf -o 'L df -h' /tmp/evil",
+            "timeout 30' df -h' /tmp/evil",
         ] {
             assert_eq!(r.verdict(c), RuleVerdict::None, "{c}");
         }
@@ -618,12 +774,23 @@ mod tests {
             r"echo \# x",
             "cat <<<text",
             "echo x 2>&1 >/dev/null",
+            "echo x 2>&1>/dev/null",
+            "echo x >&2>/dev/null",
+            "echo x >/dev/null>&2",
+            "echo x 2>&1>>/dev/null",
+            "echo x >/dev/null>/dev/null",
             "echo x >/dev/null 2>&1",
             "echo x 2>/dev/null | cat -",
             "echo x >&2",
             "echo x >& 2",
             "PAGER=cat cat x",
             "PAGER= cat x",
+            "PAGER='cat' cat x",
+            "PAGER=\"cat\" cat x",
+            "PAGER='' cat x",
+            "PAGER=\"\" cat x",
+            "LANG='en_US.UTF-8' df -h",
+            "LANG=\"C.UTF-8\" df -h",
         ] {
             assert!(matches!(r.verdict(c), RuleVerdict::Allow(_)), "{c}");
         }
