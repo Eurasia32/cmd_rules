@@ -25,6 +25,7 @@
 //! what to ask about and what never to do, and are not a boundary around a
 //! program.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -225,7 +226,8 @@ fn glob(pattern: &str, text: &str) -> bool {
 /// taken apart ([`subcommands`]), runs or expands something out of sight,
 /// writes by redirection, or is read differently from one shell to the next.
 pub fn parts(command: &str, shell: Shell) -> Option<Vec<String>> {
-    if has_odd_space(command) {
+    let command = &line_ends(command, shell);
+    if command.contains(is_odd_space) {
         return None;
     }
     match shell {
@@ -235,43 +237,33 @@ pub fn parts(command: &str, shell: Shell) -> Option<Vec<String>> {
     }
 }
 
-/// A character that separates words in one shell and belongs to them in
-/// another: `TZ=x␌df touch y` is `touch` to a POSIX shell, `df` to one that
-/// splits at a form feed. A carriage return is one unless it ends a line.
-fn is_odd_space(c: char, next: Option<char>) -> bool {
-    match c {
-        ' ' | '\t' | '\n' => false,
-        '\r' => next != Some('\n'),
-        _ => c.is_whitespace() || c.is_control(),
+/// [command] with its lines ended by a line feed alone, where the shell takes
+/// a carriage return before it for a part of the end. A POSIX shell does not:
+/// `uniq a ␍␊` writes a file of that name.
+fn line_ends(command: &str, shell: Shell) -> Cow<'_, str> {
+    match shell {
+        Shell::Windows if command.contains("\r\n") => command.replace("\r\n", "\n").into(),
+        _ => command.into(),
     }
 }
 
-/// [command]'s characters, each with the one after it.
-fn with_next(command: &str) -> impl Iterator<Item = (char, Option<char>)> {
-    command.chars().zip(command.chars().skip(1).map(Some).chain([None]))
-}
-
-fn has_odd_space(command: &str) -> bool {
-    with_next(command).any(|(c, next)| is_odd_space(c, next))
+/// A character that separates words in one shell and belongs to them in
+/// another: `TZ=x␌df touch y` is `touch` to a POSIX shell, `df` to one that
+/// splits at a form feed.
+fn is_odd_space(c: char) -> bool {
+    !matches!(c, ' ' | '\t' | '\n') && (c.is_whitespace() || c.is_control())
 }
 
 /// [command] as every shell reads its white space: one text, or two when some
 /// of it parts words in one shell and belongs to them in another. What a
 /// command may do is the worse of the two.
-pub fn readings(command: &str) -> Vec<String> {
-    if !has_odd_space(command) {
-        return vec![command.to_string()];
+pub fn readings(command: &str, shell: Shell) -> Vec<String> {
+    let command = line_ends(command, shell);
+    if !command.contains(is_odd_space) {
+        return vec![command.into_owned()];
     }
-    let read_as = |space: char, line_end: char| {
-        with_next(command)
-            .map(|(c, next)| match c {
-                _ if !is_odd_space(c, next) => c,
-                '\r' => line_end,
-                _ => space,
-            })
-            .collect()
-    };
-    vec![read_as(' ', '\n'), read_as('_', '_')]
+    let parted = command.replace('\r', "\n").replace(is_odd_space, " ");
+    vec![parted, command.replace(is_odd_space, "_")]
 }
 
 /// Whether something runs, or is put together, that the text does not show as
@@ -482,7 +474,7 @@ static WIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||\|&|[;|&\r\
 /// or `eval` is not seen: those are `sh`, `bash`, `eval`.
 pub fn programs(command: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for reading in readings(command) {
+    for reading in readings(command, Shell::Posix) {
         programs_of(&reading, &mut out);
     }
     out
@@ -519,7 +511,7 @@ fn programs_of(command: &str, out: &mut Vec<String>) {
 /// parts of what is inside a substitution or subshell, without and with
 /// their wrappers, and the whole line; for every way its white space is read.
 fn candidates(command: &str, shell: Shell) -> Vec<String> {
-    let mut out: Vec<String> = readings(command).iter().flat_map(|r| candidates_of(r, shell)).collect();
+    let mut out: Vec<String> = readings(command, shell).iter().flat_map(|r| candidates_of(r, shell)).collect();
     out.sort();
     out.dedup();
     out
@@ -966,6 +958,7 @@ mod tests {
             "TZ=x\u{a0}df rm -rf /srv",
             "TZ=x\u{2028}df rm -rf /srv",
             "TZ=x\rdf rm -rf /srv",
+            "df -h\r\ndf -i\r\n",
             // What an expansion puts together, evaluates or runs.
             r#"df "${x:=\$}" "${y:=${x}(rm -rf /srv)}" "${y@P}""#,
             r#"df "${y:=a[\$""(rm -rf /srv)]}" "$[y]""#,
@@ -1000,7 +993,6 @@ mod tests {
             "PAGER=\"\" cat x",
             "LANG='en_US.UTF-8' df -h",
             "LANG=\"C.UTF-8\" df -h",
-            "df -h\r\ndf -i\r\n",
             "df -h \\\t",
             "echo \"${HOME}/x\" \"$HOME\" '$1'",
             "echo \"say \\\"hi\\\"\" 'a|b;c'",
@@ -1021,7 +1013,7 @@ mod tests {
     #[test]
     fn a_denied_program_is_found_however_white_space_is_read() {
         let r = rules(&["df *"], &[], &["rm *"]);
-        for c in ["TZ=x\u{c}df rm -rf /srv", "TZ=x\u{a0}df rm -rf /srv", "TZ=x\rdf rm x", "df -h\u{c}; rm x", "rm\u{a0}x", "echo x\rrm x"] {
+        for c in ["TZ=x\u{c}df rm -rf /srv", "TZ=x\u{a0}df rm -rf /srv", "TZ=x\rdf rm x", "df -h\u{c}; rm x", "rm\u{a0}x", "echo x\rrm x", "df -h\r\nrm x\r\n"] {
             assert_eq!(r.verdict(c, Posix), RuleVerdict::Deny("rm *".into()), "{c:?}");
         }
         assert_eq!(programs("TZ=x\u{c}df rm -rf /srv"), ["df", "rm"]);
