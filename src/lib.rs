@@ -56,6 +56,10 @@ pub enum Shell {
     /// PowerShell or cmd.exe: which one a Windows machine answers with is its
     /// setting, so a command is allowed only as both read it.
     Windows,
+    /// Unknown target shell: deny/ask checks both POSIX and Windows readings,
+    /// and allow rules pass only when both POSIX and Windows parse the command
+    /// cleanly into the exact same parts.
+    Any,
 }
 
 impl Shell {
@@ -151,18 +155,20 @@ pub fn suggest(command: &str, shell: Shell) -> Option<String> {
 }
 
 /// [part] as an allow rule is held against it. `sudo`, `TZ=UTC` and the rest
-/// run nothing by themselves only where the shell is a POSIX one.
+/// run nothing by themselves only where the shell is known to be POSIX.
 fn unwrapped(part: &str, shell: Shell) -> String {
     match shell {
         Shell::Posix => strip_wrappers(part, false),
-        Shell::Windows => part.to_string(),
+        Shell::Windows | Shell::Any => part.to_string(),
     }
 }
 
 /// The first of the deny or ask [rules] one of [candidates] meets. A Windows
-/// shell knows no case in a program's name, and so neither do they.
+/// shell knows no case in a program's name, and so neither do they (and
+/// [`Shell::Any`] stays case-insensitive so Windows denies are never bypassed).
 fn first_match(rules: &[String], candidates: &[String], shell: Shell) -> Option<String> {
-    let cased = |s: &str| if shell == Shell::Windows { s.to_lowercase() } else { s.to_string() };
+    let fold_case = matches!(shell, Shell::Windows | Shell::Any);
+    let cased = |s: &str| if fold_case { s.to_lowercase() } else { s.to_string() };
     let candidates: Vec<String> = candidates.iter().map(|c| cased(c)).collect();
     rules.iter().find(|r| {
         let p = cased(&pattern_of(r));
@@ -226,6 +232,11 @@ fn glob(pattern: &str, text: &str) -> bool {
 /// taken apart ([`subcommands`]), runs or expands something out of sight,
 /// writes by redirection, or is read differently from one shell to the next.
 pub fn parts(command: &str, shell: Shell) -> Option<Vec<String>> {
+    if shell == Shell::Any {
+        let posix = parts(command, Shell::Posix)?;
+        let win = parts(command, Shell::Windows)?;
+        return (posix == win).then_some(posix);
+    }
     let command = &line_ends(command, shell);
     if command.contains(is_odd_space) {
         return None;
@@ -234,6 +245,7 @@ pub fn parts(command: &str, shell: Shell) -> Option<Vec<String>> {
         Shell::Posix if hides(command) || writes(command) => None,
         Shell::Posix => subcommands(command),
         Shell::Windows => windows_parts(command),
+        Shell::Any => unreachable!(),
     }
 }
 
@@ -307,13 +319,18 @@ fn windows_parts(command: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut pending_operator = false;
+    // `(op_char, count)` while an operator (`|` / `&`) is awaiting its right-hand command;
+    // count == 1 allows an immediately adjacent identical char (`&&` / `||`), count == 2 does not.
+    let mut pending_op: Option<(char, u8)> = None;
     for c in command.chars() {
         match c {
             // An escape, a variable's text put in before cmd.exe reads the
-            // line, a block, a redirection, a comment; and the typographic
-            // quotes, which PowerShell takes for quotes.
-            '`' | '^' | '%' | '(' | ')' | '{' | '}' | '<' | '>' | '#' | '\u{2018}'..='\u{201e}' => return None,
+            // line (`%VAR%` or delayed `!VAR!`), a block, a redirection, a
+            // comment, typographic dashes (PowerShell reads them as `-`), and
+            // typographic quotes (PowerShell reads them as quotes).
+            '`' | '^' | '%' | '!' | '(' | ')' | '{' | '}' | '<' | '>' | '#' | '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201e}' => {
+                return None;
+            }
             ';' | '|' | '&' | '\n' | '\r' => {
                 if quote.is_some() {
                     return None;
@@ -321,8 +338,14 @@ fn windows_parts(command: &str) -> Option<Vec<String>> {
                 let part = cur.trim();
                 if !part.is_empty() {
                     out.push(part.to_string());
-                    pending_operator = matches!(c, '|' | '&');
-                } else if matches!(c, '|' | '&') && !pending_operator {
+                    pending_op = matches!(c, '|' | '&').then_some((c, 1));
+                } else if matches!(c, '|' | '&') {
+                    match pending_op {
+                        Some((op, 1)) if op == c => pending_op = Some((op, 2)),
+                        _ => return None,
+                    }
+                } else if pending_op.is_some() {
+                    // `;` or newline right after `|`, `&`, `||`, or `&&` is invalid.
                     return None;
                 }
                 cur.clear();
@@ -333,12 +356,17 @@ fn windows_parts(command: &str) -> Option<Vec<String>> {
             _ if quote == Some(c) => quote = None,
             _ => {}
         }
-        if !c.is_whitespace() {
-            pending_operator = false;
+        if c.is_whitespace() {
+            if let Some((op, 1)) = pending_op {
+                // Whitespace breaks `&&` / `||`, so a later `&` / `|` cannot merge.
+                pending_op = Some((op, 2));
+            }
+        } else {
+            pending_op = None;
         }
         cur.push(c);
     }
-    if quote.is_some() || pending_operator {
+    if quote.is_some() || pending_op.is_some() {
         return None;
     }
     let part = cur.trim();
@@ -459,9 +487,101 @@ pub fn subcommands(command: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Every operator and bracket, quotes ignored: where a command is taken apart
-/// when it must be seen into, giving more texts, never fewer.
-static WIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||\|&|[;|&\r\n(){}`]|\$\(").unwrap());
+/// Whether byte at [idx] is preceded by an odd number of backslashes.
+fn is_backslash_escaped(bytes: &[u8], idx: usize) -> bool {
+    let mut count = 0usize;
+    let mut k = idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        count += 1;
+        k -= 1;
+    }
+    count % 2 == 1
+}
+
+/// Split [command] at every shell operator and bracket, ignoring quotes,
+/// while keeping unescaped descriptor redirections (`2>&1`, `0<&0`,
+/// `&>/dev/null`) intact so leading-redirection stripping still exposes the
+/// command that follows.
+pub fn wide_parts(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep_len = match bytes[i] {
+            b';' | b'\r' | b'\n' | b'(' | b')' | b'{' | b'}' | b'`' => 1,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => 2,
+            b'|' => {
+                if matches!(bytes.get(i + 1), Some(b'|' | b'&')) { 2 } else { 1 }
+            }
+            b'&' => {
+                let prev_unescaped_redir = i
+                    .checked_sub(1)
+                    .is_some_and(|p| matches!(bytes[p], b'>' | b'<') && !is_backslash_escaped(bytes, p));
+                let next = bytes.get(i + 1).copied();
+                // Keep unescaped `>&`, `<&`, and `&>` / `&>>` attached as redirections;
+                // an escaped `\>&` runs the trailing command in bash, so split at `&`.
+                if prev_unescaped_redir || (next == Some(b'>') && !is_backslash_escaped(bytes, i)) {
+                    0
+                } else if next == Some(b'&') {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        };
+        if sep_len > 0 {
+            out.push(&command[start..i]);
+            i += sep_len;
+            start = i;
+        } else {
+            i += command[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out.push(&command[start..]);
+    out
+}
+
+/// Extract the first shell word (with matching outer quotes removed) and the
+/// trimmed remainder of [s], handling spaces inside quotes (e.g.
+/// `"C:\Program Files\Git\usr\bin\rm.exe" -rf /`).
+pub fn first_word_and_rest(s: &str) -> Option<(String, &str)> {
+    let trimmed = s.trim_start_matches(is_blank);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.char_indices().peekable();
+    let mut quote: Option<char> = None;
+    let mut end = trimmed.len();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' && chars.peek().is_some_and(|&(_, n)| matches!(n, '"' | '\\')) {
+                chars.next();
+            }
+        } else if is_blank(c) {
+            end = i;
+            break;
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '\\' {
+            chars.next();
+        }
+    }
+    let raw = &trimmed[..end];
+    let unquoted = strip_matching_quotes(raw).to_owned();
+    let rest = trimmed[end..].trim_start_matches(is_blank);
+    Some((unquoted, rest))
+}
+
+fn strip_matching_quotes(w: &str) -> &str {
+    w.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| w.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(w)
+}
 
 /// The programs [command] runs, in order and each once: the first word of
 /// every part once assignments and wrappers are off, by its name where a
@@ -473,21 +593,27 @@ static WIDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||\|&|[;|&\r\
 /// quote, an expansion) is left out. What runs inside `sh -c '…'`, a script
 /// or `eval` is not seen: those are `sh`, `bash`, `eval`.
 pub fn programs(command: &str) -> Vec<String> {
+    programs_for(command, Shell::Posix)
+}
+
+/// Like [`programs`], resolving executable basenames according to [shell]
+/// (e.g. stripping `\` paths and `.exe`/`.cmd`/`.bat`/`.com` on Windows).
+pub fn programs_for(command: &str, shell: Shell) -> Vec<String> {
     let mut out = Vec::new();
-    for reading in readings(command, Shell::Posix) {
-        programs_of(&reading, &mut out);
+    for reading in readings(command, shell) {
+        programs_of(&reading, shell, &mut out);
     }
     out
 }
 
-fn programs_of(command: &str, out: &mut Vec<String>) {
+fn programs_of(command: &str, shell: Shell, out: &mut Vec<String>) {
     // A substitution runs a program wherever it is written, quotes included.
     let substitutes = ["$(", "`", "<(", ">("].iter().any(|s| command.contains(s));
     let parts = subcommands(command)
         .filter(|_| !substitutes)
-        .unwrap_or_else(|| WIDE.split(command).map(str::to_string).collect());
+        .unwrap_or_else(|| wide_parts(command).into_iter().map(str::to_string).collect());
     let name = |w: &str| {
-        let w = w.rsplit('/').next().unwrap_or(w);
+        let w = program_name(strip_matching_quotes(w), shell);
         let ok = !w.is_empty()
             && !w.starts_with('-')
             && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+@:".contains(c));
@@ -496,7 +622,13 @@ fn programs_of(command: &str, out: &mut Vec<String>) {
     for part in parts {
         let (words, _) = split_words(&part);
         let assigned = |w: &&str| w.split_once('=').is_some_and(|(n, _)| is_env_name(n));
-        let sudo = words.iter().find(|w| !assigned(w)) == Some(&"sudo");
+        let sudo = words
+            .iter()
+            .find(|w| !assigned(w))
+            .is_some_and(|w| {
+                let unq = strip_matching_quotes(w);
+                unq.rsplit('/').next().unwrap_or(unq) == "sudo"
+            });
         let bare = strip_wrappers(&part, true);
         let program = split_words(&bare).0.first().copied().and_then(name);
         for found in [sudo.then(|| "sudo".to_owned()), program].into_iter().flatten() {
@@ -511,7 +643,18 @@ fn programs_of(command: &str, out: &mut Vec<String>) {
 /// parts of what is inside a substitution or subshell, without and with
 /// their wrappers, and the whole line; for every way its white space is read.
 fn candidates(command: &str, shell: Shell) -> Vec<String> {
-    let mut out: Vec<String> = readings(command, shell).iter().flat_map(|r| candidates_of(r, shell)).collect();
+    let shells: &[Shell] = match shell {
+        Shell::Any => &[Shell::Posix, Shell::Windows],
+        s => std::slice::from_ref(match s {
+            Shell::Posix => &Shell::Posix,
+            Shell::Windows => &Shell::Windows,
+            Shell::Any => unreachable!(),
+        }),
+    };
+    let mut out: Vec<String> = shells
+        .iter()
+        .flat_map(|&s| readings(command, s).into_iter().flat_map(move |r| candidates_of(&r, s)))
+        .collect();
     out.sort();
     out.dedup();
     out
@@ -519,18 +662,23 @@ fn candidates(command: &str, shell: Shell) -> Vec<String> {
 
 fn candidates_of(command: &str, shell: Shell) -> Vec<String> {
     let mut out = vec![collapse(command)];
-    for part in WIDE.split(command).chain(subcommands(command).unwrap_or_default().iter().map(String::as_str)) {
+    for part in wide_parts(command)
+        .into_iter()
+        .chain(subcommands(command).unwrap_or_default().iter().map(String::as_str))
+    {
         let p = collapse(part);
         if p.is_empty() {
             continue;
         }
         let bare = collapse(&strip_wrappers(part, true));
-        // A program named by its path, by its name too: `/bin/rm` meets
-        // `rm *`. Only more texts to check; allow rules never see these.
-        let (first, rest) = bare.split_once(' ').unwrap_or((&bare, ""));
-        let name = program_name(first, shell);
-        if !name.is_empty() && name != first {
-            out.push(collapse(&format!("{name} {rest}")));
+        // A program named by its path or quoted path, by its name too:
+        // `/bin/rm` and `"C:\Windows\System32\reg.exe"` meet `rm *` / `reg *`.
+        // Only more texts to check; allow rules never see these.
+        if let Some((first, rest)) = first_word_and_rest(&bare) {
+            let name = program_name(&first, shell);
+            if !name.is_empty() && (name != first || bare.starts_with(['"', '\''])) {
+                out.push(collapse(&format!("{name} {rest}")));
+            }
         }
         out.push(p);
         out.push(bare);
@@ -538,12 +686,12 @@ fn candidates_of(command: &str, shell: Shell) -> Vec<String> {
     out
 }
 
-/// The program [word] runs, its path left off; on Windows, what marks it a
-/// program too (`C:\Windows\System32\reg.exe` is `reg`).
-fn program_name(word: &str, shell: Shell) -> &str {
+/// The program [word] runs, its path left off; on Windows (or [`Shell::Any`]),
+/// what marks it a program too (`C:\Windows\System32\reg.exe` is `reg`).
+pub fn program_name(word: &str, shell: Shell) -> &str {
     match shell {
         Shell::Posix => word.rsplit('/').next().unwrap_or(word),
-        Shell::Windows => {
+        Shell::Windows | Shell::Any => {
             let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
             match name.rsplit_once('.') {
                 Some((stem, end)) if ["exe", "com", "cmd", "bat"].iter().any(|e| end.eq_ignore_ascii_case(e)) => stem,
@@ -609,44 +757,150 @@ const SAFE_ENV: &[&str] = &["LANG", "LANGUAGE", "TZ", "NO_COLOR", "TERM", "COLUM
 /// Those that name a command to show the output with: none, or `cat`.
 const PAGERS: &[&str] = &["PAGER", "SYSTEMD_PAGER"];
 
+/// How many leading words a POSIX redirection at the start of a simple command
+/// occupies (`</dev/null` -> 1, `< /dev/null` -> 2, `<< EOF` -> 2, `<<- EOF` -> 2,
+/// `2>&1` -> 1, `2> out` -> 2).
+fn leading_redirection_words(word: &str) -> usize {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let after_op = if let Some(r) = rest.strip_prefix("<<<").or_else(|| rest.strip_prefix("<<-")).or_else(|| rest.strip_prefix("&>>")) {
+        r
+    } else if let Some(r) = rest
+        .strip_prefix("&>")
+        .or_else(|| rest.strip_prefix(">>"))
+        .or_else(|| rest.strip_prefix("<<"))
+        .or_else(|| rest.strip_prefix(">|"))
+        .or_else(|| rest.strip_prefix("<>"))
+        .or_else(|| rest.strip_prefix(">&"))
+        .or_else(|| rest.strip_prefix("<&"))
+    {
+        r
+    } else if let Some(r) = rest.strip_prefix('>').or_else(|| rest.strip_prefix('<')) {
+        r
+    } else {
+        return 0;
+    };
+    if after_op.is_empty() { 2 } else { 1 }
+}
+
+/// Whether [w] is a valid GNU `timeout` duration (`5`, `30s`, `.5`, `+5`, `inf`).
+fn is_timeout_duration(w: &str) -> bool {
+    let lower = w.to_ascii_lowercase();
+    if lower == "inf" || lower == "infinity" {
+        return true;
+    }
+    let s = w.strip_prefix('+').unwrap_or(w);
+    let bytes = s.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_digit)
+        || (bytes.first() == Some(&b'.') && bytes.get(1).is_some_and(u8::is_ascii_digit))
+}
+
+/// Whether a short flag cluster (e.g. `-nu`) ends with an option letter that
+/// takes a separate next-word argument (excluding `--` long flags).
+fn short_flag_takes_next(w: &str, value_letters: &str) -> bool {
+    w.starts_with('-')
+        && !w.starts_with("--")
+        && w.len() >= 2
+        && w.chars().last().is_some_and(|c| value_letters.contains(c))
+        && w[1..w.len() - 1].chars().all(|c| c.is_ascii_alphanumeric() && !value_letters.contains(c))
+}
+
+/// Whether [w] matches a GNU-style long option (or unambiguous abbreviation
+/// starting with `min_pfx` that is a prefix of `full`) taking a separate next
+/// word as its argument (so no-arg options like `--preserve-groups` or
+/// `--reset-timestamp` are never mistaken for argument-taking flags).
+fn matches_long_arg(w: &str, specs: &[(&str, &str)]) -> bool {
+    !w.contains('=') && specs.iter().any(|(min_pfx, full)| w.starts_with(min_pfx) && full.starts_with(w))
+}
+
 /// [part] without what only runs it: `sudo`, `timeout 30`, `time`, `nice
-/// -n 5`, `nohup`, `stdbuf -oL`, `command`, `builtin`, `noglob`, a bare
-/// `xargs`, and leading assignments (those of [`SAFE_ENV`], `LC_*`, and a pager
-/// that is `cat`).
+/// -n 5`, `nohup`, `stdbuf -oL`, `command`, `builtin`, `noglob`, and leading
+/// assignments (those of [`SAFE_ENV`], `LC_*`, and a pager that is `cat`).
 ///
 /// [any_env] for a text that is only checked, never allowed: every assignment
-/// goes, and so do `env`, the options of `sudo` and `exec`, and the shell's
-/// keyword before a command (`do`, `then`, `!`, `coproc`).
+/// and leading redirection goes, and so do `env`, `xargs`, path-qualified
+/// wrappers (`/usr/bin/sudo`), the options of `sudo` and `exec`, and the
+/// shell's keyword before a command (`do`, `then`, `!`, `coproc`).
 pub fn strip_wrappers(part: &str, any_env: bool) -> String {
     let (mut words, unclosed) = split_words(part);
     if !any_env && unclosed {
         return words.join(" ");
     }
     while let Some(first) = words.first().copied() {
-        let took = if let Some((name, value)) = first.split_once('=')
+        let cmd_word = if any_env {
+            let unq = strip_matching_quotes(first);
+            unq.rsplit('/').next().unwrap_or(unq)
+        } else {
+            first
+        };
+        let took = if any_env && leading_redirection_words(first) > 0 {
+            leading_redirection_words(first)
+        } else if let Some((name, value)) = first.split_once('=')
             && is_env_name(name)
         {
             let plain = PAGERS.contains(&name) && matches!(value, "" | "cat" | "''" | "\"\"" | "'cat'" | "\"cat\"");
             if any_env || plain || SAFE_ENV.contains(&name) || name.starts_with("LC_") { 1 } else { 0 }
         } else {
-            match first {
+            match cmd_word {
                 // Its options too where more texts are checked (deny, ask):
-                // `sudo -u root rm`.
+                // `sudo -u root rm`, `sudo -nu root rm`, `sudo --user root rm`, `sudo -R / rm`.
                 "sudo" if any_env => {
+                    const SUDO_LONG_ARGS: &[(&str, &str)] = &[
+                        ("--u", "--user"),
+                        ("--g", "--group"),
+                        ("--ho", "--host"),
+                        ("--pro", "--prompt"),
+                        ("--cl", "--close-from"),
+                        ("--chd", "--chdir"),
+                        ("--chr", "--chroot"),
+                        ("--ro", "--role"),
+                        ("--t", "--type"),
+                        ("--co", "--command-timeout"),
+                        ("--o", "--other-user"),
+                    ];
                     let mut n = 1;
                     while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
                         if *w == "--" {
                             n += 1;
                             break;
                         }
-                        n += if matches!(*w, "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-r" | "-t" | "-T" | "-U") { 2 } else { 1 };
+                        n += if matches_long_arg(w, SUDO_LONG_ARGS) || short_flag_takes_next(w, "ughpCDRrtTU") { 2 } else { 1 };
                     }
                     n
                 }
-                "sudo" | "time" | "nohup" | "command" | "builtin" | "noglob" => {
-                    // `command -v` looks a command up; it does not run one.
-                    if first == "command" && words.get(1).is_some_and(|w| w.starts_with('-')) { 0 } else { 1 }
+                "command" => {
+                    if any_env {
+                        let mut n = 1;
+                        let mut lookup = false;
+                        while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
+                            if *w == "--" {
+                                n += 1;
+                                break;
+                            }
+                            if w.contains(['v', 'V']) {
+                                lookup = true;
+                                break;
+                            }
+                            n += 1;
+                        }
+                        if lookup { 0 } else { n }
+                    } else if words.get(1).is_some_and(|w| w.starts_with('-')) {
+                        0
+                    } else {
+                        1
+                    }
                 }
+                "time" if any_env => {
+                    let mut n = 1;
+                    while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        }
+                        n += 1;
+                    }
+                    n
+                }
+                "sudo" | "time" | "nohup" | "builtin" | "noglob" => 1,
                 "exec" if any_env => {
                     let mut n = 1;
                     while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
@@ -675,16 +929,39 @@ pub fn strip_wrappers(part: &str, any_env: bool) -> String {
                     }
                 }
                 "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" if any_env => 1,
-                "xargs" if words.get(1).is_some_and(|w| !w.starts_with('-')) => 1,
+                // Never strip `xargs` in allowlist mode: stdin supplies extra
+                // arguments that the allow pattern never saw. Under `any_env`,
+                // note `--replace`, `--eof`, and `--max-lines` take optional
+                // `=val` only and NEVER consume the next word.
+                "xargs" if any_env => {
+                    const XARGS_LONG_ARGS: &[(&str, &str)] = &[
+                        ("--ar", "--arg-file"),
+                        ("--del", "--delimiter"),
+                        ("--max-a", "--max-args"),
+                        ("--max-p", "--max-procs"),
+                        ("--max-c", "--max-chars"),
+                        ("--pr", "--process-slot-var"),
+                    ];
+                    let mut n = 1;
+                    while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        }
+                        n += if matches_long_arg(w, XARGS_LONG_ARGS) || short_flag_takes_next(w, "adEIJLnPRsS") { 2 } else { 1 };
+                    }
+                    if words.get(n).is_some() { n } else { 0 }
+                }
                 // Only where more texts are checked (deny, ask): `env` may
                 // set anything.
                 "env" if any_env => {
+                    const ENV_LONG_ARGS: &[(&str, &str)] = &[("--un", "--unset"), ("--ch", "--chdir")];
                     let mut n = 1;
                     while let Some(w) = words.get(n) {
                         if *w == "--" {
                             n += 1;
                             break;
-                        } else if *w == "-u" || *w == "--unset" || *w == "-C" || *w == "--chdir" {
+                        } else if matches_long_arg(w, ENV_LONG_ARGS) || short_flag_takes_next(w, "uC") {
                             n += 2;
                         } else if w.starts_with('-') || w.contains('=') {
                             n += 1;
@@ -695,21 +972,46 @@ pub fn strip_wrappers(part: &str, any_env: bool) -> String {
                     n
                 }
                 "timeout" => {
+                    const TIMEOUT_LONG_ARGS: &[(&str, &str)] = &[("--s", "--signal"), ("--k", "--kill-after")];
                     let mut n = 1;
                     while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
-                        // `-s KILL`, `-k 5`: an option and its value.
-                        n += if matches!(*w, "-s" | "--signal" | "-k" | "--kill-after") { 2 } else { 1 };
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        }
+                        // `-s KILL`, `-k 5`, `--s KILL`, `--sig KILL`, `--k 5`, `--kill-after 5`
+                        // (without `=`, which carries the value in the same word).
+                        n += if matches_long_arg(w, TIMEOUT_LONG_ARGS) || short_flag_takes_next(w, "sk") { 2 } else { 1 };
                     }
-                    if words.get(n).is_some_and(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit())) { n + 1 } else { 0 }
+                    if words.get(n).is_some_and(|w| is_timeout_duration(w)) { n + 1 } else { 0 }
                 }
                 "nice" => {
-                    if words.get(1) == Some(&"-n") { 3 } else if words.get(1).is_some_and(|w| w.starts_with('-')) { 2 } else { 1 }
-                }
-                "stdbuf" => {
+                    const NICE_LONG_ARGS: &[(&str, &str)] = &[("--a", "--adjustment")];
                     let mut n = 1;
                     while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
-                        // `-o L` as well as `-oL`.
-                        n += if matches!(*w, "-i" | "-o" | "-e") { 2 } else { 1 };
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        }
+                        let takes_arg = *w == "-n" || matches_long_arg(w, NICE_LONG_ARGS);
+                        n += if takes_arg { 2 } else { 1 };
+                    }
+                    n
+                }
+                "stdbuf" => {
+                    const STDBUF_LONG_ARGS: &[(&str, &str)] = &[
+                        ("--i", "--input"),
+                        ("--o", "--output"),
+                        ("--e", "--error"),
+                    ];
+                    let mut n = 1;
+                    while let Some(w) = words.get(n).filter(|w| w.starts_with('-')) {
+                        if *w == "--" {
+                            n += 1;
+                            break;
+                        }
+                        // `-o L`, `--o L`, `--output L`, as well as `-oL` / `--output=L`.
+                        n += if matches_long_arg(w, STDBUF_LONG_ARGS) || short_flag_takes_next(w, "ioe") { 2 } else { 1 };
                     }
                     n
                 }
@@ -1061,5 +1363,92 @@ mod tests {
         }
         assert_eq!(suggest("Restart-Service -Name nginx", Windows).as_deref(), Some("Restart-Service -Name nginx"));
         assert_eq!(suggest("echo \"\\\" ; rd x #\"", Windows), None);
+    }
+
+    #[test]
+    fn unknown_shell_and_wrapper_hardening_block_evasions() {
+        // M1: xargs must never be stripped in allowlist mode, while deny still catches it.
+        let allow_cat = rules(&["echo *", "cat /var/log/*", "systemctl restart nginx"], &[], &["rm *"]);
+        assert_eq!(allow_cat.verdict("xargs cat /var/log/app.log <<< /etc/shadow", Posix), RuleVerdict::None);
+        assert_eq!(allow_cat.verdict("echo /etc/shadow | xargs cat /var/log/app.log", Posix), RuleVerdict::None);
+        assert_eq!(allow_cat.verdict("echo sshd | xargs systemctl restart nginx", Posix), RuleVerdict::None);
+        assert_eq!(allow_cat.verdict("xargs -0 rm -rf", Posix), RuleVerdict::Deny("rm *".into()));
+
+        // M2: leading redirections (including heredocs and comments), long/combined
+        // wrapper flags, path-qualified wrappers, and quoted paths must not evade deny.
+        let deny_rm = rules(&[], &[], &["rm *"]);
+        for c in [
+            "</dev/null rm -rf /",
+            ">/dev/null rm -rf /",
+            "< /dev/null rm -rf /",
+            "2>&1 rm -rf /",
+            "true; 2>&1 rm -rf / #",
+            "true; 0<&0 rm -rf / #",
+            "<< EOF rm -rf /\nEOF",
+            "<<- EOF rm -rf /\nEOF",
+            "sudo --user root rm -rf /",
+            "sudo --us root rm -rf /",
+            "sudo --preserve-groups rm -rf /",
+            "sudo --preserve-env rm -rf /",
+            "sudo --reset-timestamp rm -rf /",
+            "sudo -nu root rm -rf /",
+            "sudo -R / rm -rf /",
+            "sudo --chroot / rm -rf /",
+            "echo \\>&rm -rf / # comment",
+            "/usr/bin/sudo rm -rf /",
+            "/usr/bin/env rm -rf /",
+            "env -iu FOO rm -rf /",
+            "env -iC / rm -rf /",
+            "env --un FOO rm -rf /",
+            "timeout --sig KILL 5 rm -rf /",
+            "timeout --s KILL 5 rm -rf /",
+            "timeout .5 rm -rf /",
+            "timeout +5 rm -rf /",
+            "timeout inf rm -rf /",
+            "/usr/bin/timeout 5 rm -rf /",
+            "nice --adjustment 5 rm -rf /",
+            "nice --a 5 rm -rf /",
+            "nice -n 5 -- rm -rf /",
+            "nice -n 1 -n 2 rm -rf /",
+            "stdbuf --output L rm -rf /",
+            "stdbuf --o L rm -rf /",
+            "command -p rm -rf /",
+            "command -- rm -rf /",
+            "time -p rm -rf /",
+            "echo / | xargs --replace rm -rf {}",
+            "echo / | xargs --max-a 1 rm -rf",
+            "\"/bin/rm\" -rf /",
+            "'rm' -rf /",
+        ] {
+            assert_eq!(deny_rm.verdict(c, Posix), RuleVerdict::Deny("rm *".into()), "{c}");
+        }
+
+        // C3: Shell::Any enforces Posix ∩ Windows for allow and Posix ∪ Windows for deny.
+        let any_rules = rules(&["echo *", "cat *"], &[], &["del *", "reg *", "rm *"]);
+        for c in [
+            "echo \"\\\" ; rd C:\\srv #\"",
+            "echo ' & rd C:\\srv & '",
+            "echo $'\\'' ; touch /tmp/x #'",
+            "echo $[1+1]",
+            "echo x\r\necho y",
+            "echo !PATH!",
+            "echo \u{2013}flag",
+            "echo x | ; & echo y",
+            "echo x &&& echo y",
+            "echo x & & echo y",
+        ] {
+            assert_eq!(any_rules.verdict(c, Shell::Any), RuleVerdict::None, "{c}");
+        }
+        assert!(matches!(any_rules.verdict("echo hi", Shell::Any), RuleVerdict::Allow(_)));
+        assert!(matches!(any_rules.verdict(r"C:\Windows\System32\REG.exe delete HKLM\x", Shell::Any), RuleVerdict::Deny(_)));
+        assert!(matches!(any_rules.verdict(r#""C:\Windows\System32\reg.exe" delete HKLM\x"#, Shell::Any), RuleVerdict::Deny(_)));
+        assert!(matches!(any_rules.verdict(r#""C:\Program Files\Git\usr\bin\rm.exe" -rf /"#, Shell::Any), RuleVerdict::Deny(_)));
+        assert!(matches!(any_rules.verdict("DEL x", Shell::Any), RuleVerdict::Deny(_)));
+        assert!(matches!(any_rules.verdict("</dev/null rm -rf /", Shell::Any), RuleVerdict::Deny(_)));
+
+        // m3: programs_for resolves Windows backslash paths, extensions, and path-qualified sudo.
+        assert_eq!(programs_for(r"C:\Windows\System32\REG.exe delete HKLM\x", Windows), ["REG"]);
+        assert_eq!(programs("/usr/bin/sudo rm x"), ["sudo", "rm"]);
+        assert_eq!(programs("/usr/bin/sudo -l"), ["sudo"]);
     }
 }
